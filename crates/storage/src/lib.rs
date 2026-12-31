@@ -23,6 +23,10 @@ use schema::SchemaManager;
 
 use crate::core::constants::{CACHE_QUOTA_BYTES, MAX_PAYLOAD_BYTES, SQLITE_TIMEOUT_MS};
 
+fn cache_io_error(err: std::io::Error) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(err))
+}
+
 /// A single metadata row, shared by `fetch_metadata` and `search_metadata` so
 /// callers (and future callers) don't have to keep re-deriving the same
 /// 6-tuple shape by hand. The trailing `bool` is `is_pinned` (G-10).
@@ -126,20 +130,34 @@ impl ClipboardDb {
         let outcome = match self.store.upsert_record(mime, data, hash, max_history) {
             Ok(outcome) => outcome,
             Err(e) => {
-                if placed == Some(Adoption::Placed) {
-                    self.cache.remove(hash);
+                if placed == Some(Adoption::Placed)
+                    && let Err(remove_err) = self.cache.remove(hash)
+                {
+                    eprintln!(
+                        "{}cache rollback failed: {}",
+                        crate::core::constants::LOG_ERROR,
+                        remove_err
+                    );
                 }
                 return Err(e);
             }
         };
         if outcome.real_id == -1 {
             // Nothing was stored, so nothing may stay cached for it.
-            if placed == Some(Adoption::Placed) {
-                self.cache.remove(hash);
+            if placed == Some(Adoption::Placed)
+                && let Err(remove_err) = self.cache.remove(hash)
+            {
+                eprintln!(
+                    "{}cache rollback failed: {}",
+                    crate::core::constants::LOG_ERROR,
+                    remove_err
+                );
             }
             return Ok(-1);
         }
-        self.cache.remove_many(&outcome.expired_hashes);
+        if let Err(e) = self.cache.remove_many(&outcome.expired_hashes) {
+            eprintln!("{}cache cleanup failed: {}", crate::core::constants::LOG_ERROR, e);
+        }
         if cache_class {
             // Best effort: the row is already committed, so a quota problem must
             // never turn a successful clipboard write into an error.
@@ -167,7 +185,9 @@ impl ClipboardDb {
             if !deleted {
                 break;
             }
-            self.cache.remove(&hash);
+            self.cache
+                .remove(&hash)
+                .map_err(|e| format!("cache removal failed: {}", e))?;
         }
         Ok(())
     }
@@ -246,7 +266,7 @@ impl ClipboardDb {
     pub fn delete_by_id(&mut self, id: i64) -> Result<bool> {
         let (deleted, hash) = self.store.delete_by_id(id)?;
         if let Some(h) = hash {
-            self.cache.remove(&h);
+            self.cache.remove(&h).map_err(cache_io_error)?;
         }
         Ok(deleted)
     }
@@ -260,7 +280,7 @@ impl ClipboardDb {
     /// (`malloc_trim(3)` where it exists).
     pub fn wipe(&mut self) -> Result<()> {
         self.store.wipe()?;
-        let _ = self.cache.clear();
+        self.cache.clear().map_err(cache_io_error)?;
         crate::core::memory::release_unused_heap();
         Ok(())
     }

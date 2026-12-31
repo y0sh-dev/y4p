@@ -66,6 +66,7 @@ impl Dispatch<ExtDataControlSourceV1, SourceMetadata> for WaylandState {
                 if state.current_source.as_ref().is_some_and(|active| active.id() == source.id()) =>
             {
                 state.current_source = None;
+                source.destroy();
                 state.pending_restore_echo = None;
 
                 if state.verbose {

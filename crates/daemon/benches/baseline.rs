@@ -61,7 +61,7 @@ use y4p_core::cdc::FastCdc;
 use y4p_core::pipe::grow_to;
 use y4p_core::splice::{copy_to_file, copy_to_file_buffered, ByteTap, NoTap};
 use y4p_daemon::metrics::DaemonMetrics;
-use y4p_daemon::worker::DbWorker;
+use y4p_daemon::worker::{DbWorker, WorkerSender};
 use y4p_storage::ClipboardDb;
 use y4p_wayland::ingest::{self, Enqueue, ReaderGate};
 use y4p_wayland::state::ClipboardJob;
@@ -508,7 +508,7 @@ fn bench_splice(mode: &Mode, rows: &mut Vec<Row>) {
 /// heap did while each one was in flight: the ingestion thread reads the pipe
 /// into a `Vec`, normalises it and queues it.
 fn ingest_once(
-    tx: &std::sync::mpsc::SyncSender<ClipboardJob>,
+    tx: &WorkerSender,
     metrics: &DaemonMetrics,
     data: &mut Arc<Vec<u8>>,
     counter: &mut u64,

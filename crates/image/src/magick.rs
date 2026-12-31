@@ -4,7 +4,6 @@
 // crates/image/src/magick.rs
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -12,29 +11,28 @@ use crate::core::constants::MAGICK_PROGRAM;
 use crate::pipeline::{self, PipelineError, Transfer};
 use crate::sandbox::{self, ScratchDir};
 
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// True when `program -version` can be spawned and exits successfully.
 ///
 /// Never panics: a missing binary, a non-executable file or a non-zero exit
 /// all collapse to `false`, which is exactly the signal a caller needs to
-/// choose a fallback. All three std streams are nulled so the probe can
-/// neither block on a pipe nor write into the caller's terminal. It runs in
-/// the same sanitised environment as a real conversion, so the answer
-/// describes the tool as conversions will see it.
+/// choose a fallback. The probe runs through the pipeline with an empty
+/// input, a sink for output and a wall-clock timeout, so it can neither
+/// block on a pipe nor write into the caller's terminal. It runs in the same
+/// sanitised environment as a real conversion, so the answer describes the
+/// tool as conversions will see it.
 pub fn probe(program: &str) -> bool {
     probe_with(program, &["-version"])
 }
 
 fn probe_with(program: &str, args: &[&str]) -> bool {
-    let mut command = Command::new(program);
-    sandbox::child_env(None).apply(&mut command);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    probe_with_timeout(program, args, PROBE_TIMEOUT)
+}
+
+fn probe_with_timeout(program: &str, args: &[&str], timeout: Duration) -> bool {
+    let env = sandbox::child_env(None);
+    pipeline::run_filter_in_env(program, args, &env, std::io::empty(), &mut std::io::sink(), Some(timeout)).is_ok()
 }
 
 /// Whether ImageMagick's `magick` is usable on this system.
@@ -141,6 +139,13 @@ mod tests {
     fn probe_reports_true_for_a_working_binary() {
         // `true` ignores its arguments and always exits 0.
         assert!(probe("true"));
+    }
+
+    #[test]
+    fn probe_reports_false_when_the_probe_times_out() {
+        let started = std::time::Instant::now();
+        assert!(!probe_with_timeout("sh", &["-c", "sleep 10"], Duration::from_millis(200)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
