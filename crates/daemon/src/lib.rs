@@ -410,7 +410,9 @@ fn handle_restore_request(
         return;
     }
     state.pending_restore_echo = Some(mime);
-    state.current_source = Some(source);
+    if let Some(prev) = state.current_source.replace(source) {
+        prev.destroy();
+    }
 
     metrics.record_egress();
     if state.verbose {
