@@ -93,6 +93,11 @@ pub struct WaylandState {
     pub rx_buf: Vec<u8>,
     pub selection_received: bool,
     pub current_source: Option<ExtDataControlSourceV1>,
+    /// MIME type expected in the echo selection caused by our own restore
+    /// (`set_selection`). The compositor re-broadcasts that selection to us;
+    /// consuming the echo here prevents re-ingesting a copy we just placed on
+    /// the clipboard, which would otherwise look like a fresh external copy.
+    pub pending_restore_echo: Option<String>,
     // Private mode: same single-thread-owned field as the rest of this
     // struct, toggled by IPC Pause/Resume.
     pub paused: bool,
@@ -123,6 +128,7 @@ impl WaylandState {
             rx_buf: Vec::new(),
             selection_received: false,
             current_source: None,
+            pending_restore_echo: None,
             paused: false,
             config,
         }
@@ -145,8 +151,20 @@ impl WaylandState {
             rx_buf: Vec::new(),
             selection_received: false,
             current_source: None,
+            pending_restore_echo: None,
             paused: false,
             config,
+        }
+    }
+
+    /// Consumes the pending restore echo, if any, and reports whether the
+    /// offered MIME types are that echo. The pending value is always cleared
+    /// so a mismatching external selection racing the restore is still
+    /// ingested rather than suppressed.
+    pub fn consume_restore_echo(&mut self, offered_mimes: &[String]) -> bool {
+        match self.pending_restore_echo.take() {
+            Some(expected) => offered_mimes.iter().any(|mime| mime == &expected),
+            None => false,
         }
     }
 
@@ -206,5 +224,28 @@ mod tests {
         assert!(!state.list_types);
         assert!(state.offered_mimes.is_empty());
         assert_eq!(state.target_mime.as_deref(), Some("text/plain"));
+    }
+
+    #[test]
+    fn consume_restore_echo_returns_false_when_nothing_is_pending() {
+        let mut state = WaylandState::new_action("text/plain".to_owned(), false, config());
+        assert!(!state.consume_restore_echo(&["text/plain".to_owned()]));
+    }
+
+    #[test]
+    fn consume_restore_echo_matches_and_clears_the_expected_mime() {
+        let mut state = WaylandState::new_action("text/plain".to_owned(), false, config());
+        state.pending_restore_echo = Some("image/png".to_owned());
+        let offered = ["text/plain".to_owned(), "image/png".to_owned()];
+        assert!(state.consume_restore_echo(&offered));
+        assert!(!state.consume_restore_echo(&offered));
+    }
+
+    #[test]
+    fn consume_restore_echo_mismatch_returns_false_and_clears_pending() {
+        let mut state = WaylandState::new_action("text/plain".to_owned(), false, config());
+        state.pending_restore_echo = Some("image/png".to_owned());
+        assert!(!state.consume_restore_echo(&["text/plain".to_owned()]));
+        assert!(state.pending_restore_echo.is_none());
     }
 }
