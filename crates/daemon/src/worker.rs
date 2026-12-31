@@ -7,9 +7,18 @@ use crate::core::constants::*;
 use crate::core::payload::to_hex;
 use crate::metrics::DaemonMetrics;
 use crate::storage::ClipboardDb;
+use crate::wayland::ingest::{JobQueue, JobSendError};
 use crate::wayland::state::ClipboardJob;
 use sha3::{Digest, Sha3_256};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+
+/// Every operation that touches the writer connection, carried by one FIFO
+/// channel so ingest and mutations cannot overtake each other.
+enum WorkerMsg {
+    Ingest(ClipboardJob),
+    Delete { id: i64, reply: mpsc::SyncSender<Result<bool, String>> },
+    Wipe { reply: mpsc::SyncSender<Result<(), String>> },
+}
 
 /// Owns the single writer connection and its background thread. All
 /// persistence goes through this one channel, so SQLite only ever sees one
@@ -32,15 +41,43 @@ use std::sync::{mpsc, Arc, Mutex};
 /// image conversion included, falls behind, producers wait and then shed
 /// rather than letting payloads accumulate (see `y4p_wayland::ingest`).
 ///
-/// The connection itself is behind an `Arc<Mutex<..>>` rather than owned by the
-/// thread, because the daemon's event loop must be able to `delete` and `wipe`
-/// on the very same connection: SQLite sees a strictly serialised writer, and a
-/// `wipe` releases memory (`PRAGMA shrink_memory`, `malloc_trim(3)`) in the
-/// process that actually holds the pages. Every mutation therefore waits behind
-/// whatever job the worker is persisting, and vice versa.
+/// `delete` and `wipe` travel through the same queue as ingest jobs. A
+/// mutation therefore executes strictly after every ingest job that was
+/// already queued when it was submitted, so `wipe` always clears the history
+/// the caller could observe before the call, and a `wipe` releases memory
+/// (`PRAGMA shrink_memory`, `malloc_trim(3)`) in the process that actually
+/// holds the pages.
 pub struct DbWorker {
-    tx: mpsc::SyncSender<ClipboardJob>,
-    db: Arc<Mutex<ClipboardDb>>,
+    tx: mpsc::SyncSender<WorkerMsg>,
+}
+
+/// Submissions from the Wayland ingestion path. Wraps the shared FIFO channel
+/// so an ingest job is ordered with respect to later `delete` and `wipe` calls.
+#[derive(Clone)]
+pub struct WorkerSender {
+    tx: mpsc::SyncSender<WorkerMsg>,
+}
+
+impl WorkerSender {
+    /// Blocking submission used by synthetic producers and benchmarks.
+    pub fn send(&self, job: ClipboardJob) -> Result<(), String> {
+        self.tx
+            .send(WorkerMsg::Ingest(job))
+            .map_err(|_| "the database worker is gone; payload dropped".to_owned())
+    }
+}
+
+impl JobQueue for WorkerSender {
+    fn try_offer(&self, job: ClipboardJob) -> Result<(), JobSendError> {
+        match self.tx.try_send(WorkerMsg::Ingest(job)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(WorkerMsg::Ingest(job))) => Err(JobSendError::Full(job)),
+            // Only `Ingest` is ever sent through this handle, so the other
+            // variants cannot come back from `try_send`.
+            Err(mpsc::TrySendError::Full(_)) => Err(JobSendError::Closed),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(JobSendError::Closed),
+        }
+    }
 }
 
 impl DbWorker {
@@ -51,9 +88,7 @@ impl DbWorker {
         max_history: usize,
         sanitize_images: bool,
     ) -> Result<Self, String> {
-        let (tx, rx) = mpsc::sync_channel::<ClipboardJob>(INGEST_QUEUE_CAPACITY);
-        let db = Arc::new(Mutex::new(db));
-        let writer = Arc::clone(&db);
+        let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(INGEST_QUEUE_CAPACITY);
 
         // `Builder::spawn` reports a refused thread instead of panicking like
         // `thread::spawn`; under `panic = "abort"` that difference is a clean
@@ -61,57 +96,63 @@ impl DbWorker {
         std::thread::Builder::new()
             .name("y4p-worker".to_owned())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    let ClipboardJob { mime, payload } = job;
-                    let stored = match writer.lock() {
-                        Ok(mut db) => store_materialised(&mut db, ClipboardJob::from_payload(mime, payload), max_history, sanitize_images),
-                        // Only reachable if a writer panicked mid-transaction.
-                        // The job is dropped rather than the worker stopped,
-                        // exactly as an unstorable payload is.
-                        Err(_) => Err("database lock poisoned; payload dropped".to_string()),
-                    };
-                    match stored {
-                        Ok(Some((mime, len))) => {
-                            metrics.record_ingress();
-                            if verbose {
-                                println!("{}", log_save(&mime, len));
+                let mut db = db;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        WorkerMsg::Ingest(job) => {
+                            let stored = store_materialised(&mut db, job, max_history, sanitize_images);
+                            match stored {
+                                Ok(Some((mime, len))) => {
+                                    metrics.record_ingress();
+                                    if verbose {
+                                        println!("{}", log_save(&mime, len));
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => eprintln!("{}worker failed to persist data: {}", LOG_ERROR, e),
                             }
                         }
-                        Ok(None) => {}
-                        Err(e) => eprintln!("{}worker failed to persist data: {}", LOG_ERROR, e),
+                        WorkerMsg::Delete { id, reply } => {
+                            let outcome = db.delete_by_id(id).map_err(|e| e.to_string());
+                            let _ = reply.send(outcome);
+                        }
+                        WorkerMsg::Wipe { reply } => {
+                            let outcome = db.wipe().map_err(|e| e.to_string());
+                            let _ = reply.send(outcome);
+                        }
                     }
                 }
             })
             .map_err(|e| format!("could not start the database worker: {e}"))?;
 
-        Ok(Self { tx, db })
+        Ok(Self { tx })
     }
 
-    /// Clone of the submission channel, handed to the ingestion path so jobs
-    /// can be queued without touching the worker thread directly.
-    pub fn sender(&self) -> mpsc::SyncSender<ClipboardJob> {
-        self.tx.clone()
+    /// Handle for the ingestion path, backed by the same FIFO channel that
+    /// carries mutations.
+    pub fn sender(&self) -> WorkerSender {
+        WorkerSender { tx: self.tx.clone() }
     }
 
     /// Removes one record on the writer connection, used by the IPC `delete`
     /// command. `Ok(false)` means no such row.
     pub fn delete_by_id(&self, id: i64) -> Result<bool, String> {
-        self.with_writer(|db| db.delete_by_id(id).map_err(|e| e.to_string()))
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WorkerMsg::Delete { id, reply })
+            .map_err(|_| "database worker is gone; delete not applied".to_owned())?;
+        rx.recv().map_err(|_| "database worker dropped the delete reply".to_owned())?
     }
 
     /// Purges the whole history on the writer connection, used by the IPC
     /// `wipe` command, so the `VACUUM` and heap release happen in the daemon:
     /// the process whose memory is actually holding the cache.
     pub fn wipe(&self) -> Result<(), String> {
-        self.with_writer(|db| db.wipe().map_err(|e| e.to_string()))
-    }
-
-    /// Runs `f` with exclusive access to the writer connection. `Mutex::lock`
-    /// is fallible, and a poisoned lock is reported rather than unwrapped: the
-    /// daemon must not abort because one writer panicked.
-    fn with_writer<T>(&self, f: impl FnOnce(&mut ClipboardDb) -> Result<T, String>) -> Result<T, String> {
-        let mut db = self.db.lock().map_err(|_| "database lock poisoned; mutation not applied".to_string())?;
-        f(&mut db)
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WorkerMsg::Wipe { reply })
+            .map_err(|_| "database worker is gone; wipe not applied".to_owned())?;
+        rx.recv().map_err(|_| "database worker dropped the wipe reply".to_owned())?
     }
 }
 
@@ -398,6 +439,22 @@ mod tests {
         // lets the daemon keep ingesting after a wipe.
         let mut db = store.open();
         assert!(db.insert_raw("text/plain", b"after the wipe").unwrap() > 0);
+    }
+
+    #[test]
+    fn queued_ingest_runs_before_a_subsequent_wipe() {
+        let store = PrivateStore::new("worker-wipe-order");
+        let metrics = Arc::new(DaemonMetrics::new());
+        let worker = DbWorker::spawn(store.open(), Arc::clone(&metrics), false, 100, false).unwrap();
+        let tx = worker.sender();
+
+        for tag in 0..8u8 {
+            tx.send(ClipboardJob::new("text/plain".to_owned(), vec![tag])).unwrap();
+        }
+        worker.wipe().unwrap();
+
+        assert!(store.rows().is_empty(), "wipe clears every job queued before it");
+        assert_eq!(metrics.ingress_count(), 8, "every queued job was persisted before the wipe executed");
     }
 
     #[test]
