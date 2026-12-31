@@ -23,13 +23,13 @@ pub fn run(args: &[String], db: &mut ClipboardDb) {
     // Strict validation: 'store' only permits --verbose/-v
     if has_unsupported_flag(&ctx) {
         eprintln!("{}command 'store' does not support specified options.", LOG_ERROR);
-        return;
+        std::process::exit(1);
     }
 
     // Arity enforcement: ensure no more than one positional (MIME) is provided
     if ctx.positionals.len() > 1 {
         eprintln!("{}command 'store' accepts at most one MIME type argument.", LOG_ERROR);
-        return;
+        std::process::exit(1);
     }
 
     // Resolve target MIME from positional arguments or use system default
@@ -47,11 +47,11 @@ pub fn run(args: &[String], db: &mut ClipboardDb) {
         }
         Err(PayloadError::TooLarge { limit }) => {
             eprintln!("{}payload exceeds the {}-byte limit.", LOG_ERROR, limit);
-            return;
+            std::process::exit(1);
         }
         Err(PayloadError::Io(e)) => {
             eprintln!("{}standard input stream read failure: {}", LOG_ERROR, e);
-            return;
+            std::process::exit(1);
         }
     };
 
@@ -74,17 +74,31 @@ pub fn run(args: &[String], db: &mut ClipboardDb) {
                 println!("{}", log_save(&mime, buffer.len()));
             }
 
-            // IPC: Notify the running daemon to synchronise this new ID
+            // IPC: Notify the running daemon to synchronise this new ID.
+            // Storing offline is legitimate, so a missing or failing daemon is
+            // reported as a warning while the persisted entry remains valid.
             use std::os::unix::net::UnixStream;
-            if let Ok(mut stream) = UnixStream::connect(crate::core::get_socket_path()) {
-                let mut payload = vec![IPC_CMD_RESTORE];
-                payload.extend_from_slice(real_id.to_string().as_bytes());
-                payload.push(IPC_DELIMITER);
-                let _ = stream.write_all(&payload);
-                let _ = stream.flush();
+            let mut synchronized = false;
+            match UnixStream::connect(crate::core::get_socket_path()) {
+                Ok(mut stream) => {
+                    let mut payload = vec![IPC_CMD_RESTORE];
+                    payload.extend_from_slice(real_id.to_string().as_bytes());
+                    payload.push(IPC_DELIMITER);
+                    match stream.write_all(&payload).and_then(|()| stream.flush()) {
+                        Ok(()) => synchronized = true,
+                        Err(e) => eprintln!(
+                            "{}failed to notify the daemon: {}; stored entry was not synchronized.",
+                            LOG_WARN, e
+                        ),
+                    }
+                }
+                Err(e) => eprintln!(
+                    "{}failed to notify the daemon: {}; stored entry was not synchronized.",
+                    LOG_WARN, e
+                ),
             }
 
-            if ctx.verbose {
+            if ctx.verbose && synchronized {
                 println!("{}system clipboard synchronized.", LOG_INFO);
             }
         }
@@ -98,6 +112,7 @@ pub fn run(args: &[String], db: &mut ClipboardDb) {
         }
         Err(e) => {
             eprintln!("{}database transaction failure: {}", LOG_ERROR, e);
+            std::process::exit(1);
         }
     }
 }

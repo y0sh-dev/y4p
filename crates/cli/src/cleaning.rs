@@ -100,7 +100,10 @@ pub fn delete_run(args: &[String], db: &mut ClipboardDb) {
         DaemonReply::Unavailable => match db.delete_by_id(real_id) {
             Ok(true) => println!("{}removed entry [ID: {}].", LOG_INFO, real_id),
             Ok(false) => eprintln!("{}record with ID {} not found.", LOG_ERROR, real_id),
-            Err(e) => eprintln!("{}storage transaction failure: {}", LOG_ERROR, e),
+            Err(e) => {
+                eprintln!("{}storage transaction failure: {}", LOG_ERROR, e);
+                std::process::exit(1);
+            }
         },
         DaemonReply::Line(reply) => match reply.as_str() {
             "OK:true" => println!("{}removed entry [ID: {}].", LOG_INFO, real_id),
@@ -148,7 +151,10 @@ pub fn wipe_run(args: &[String], db: &mut ClipboardDb) {
     match request_daemon(&[IPC_CMD_WIPE]) {
         DaemonReply::Unavailable => match db.wipe() {
             Ok(_) => println!("{}storage purged and optimized (VACUUM completed).", LOG_INFO),
-            Err(e) => eprintln!("{}database reset failure: {}", LOG_ERROR, e),
+            Err(e) => {
+                eprintln!("{}database reset failure: {}", LOG_ERROR, e);
+                std::process::exit(1);
+            }
         },
         DaemonReply::Line(reply) => match reply.as_str() {
             "OK" => println!("{}storage purged and optimized (VACUUM completed).", LOG_INFO),
