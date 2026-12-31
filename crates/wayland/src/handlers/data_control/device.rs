@@ -26,19 +26,16 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
             // Update synchronisation status
             state.selection_received = true;
 
-            // A selection caused by our own restore is deliberately *not*
-            // suppressed here: storage deduplicates by content hash, so
-            // re-ingesting it merely touches the existing row (timestamp/MRU)
-            // and never adds a duplicate, whereas a counter could not tell that
-            // apart from a genuine copy taken right after a restore — which it
-            // would drop.
-
-            // Private mode: bypass ingestion entirely (no offer.receive, no DB Worker job).
-            if state.paused {
+            // A selection caused by our own restore must not be re-ingested:
+            // it would echo the clipboard back into storage as if the user had
+            // copied it again. The offer's advertised MIME types are compared
+            // against the pending restore echo; a mismatch is a racing
+            // external selection and is ingested normally.
+            let Some(offer) = id else {
+                // The compositor cleared the selection; no echo can follow.
+                state.pending_restore_echo = None;
                 return;
-            }
-
-            let Some(offer) = id else { return };
+            };
 
             // Extract all available MIME types for this specific offer
             let mimes: Vec<String> = offer
@@ -46,6 +43,16 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 .and_then(|d| d.mimes.lock().ok())
                 .map(|g| g.clone())
                 .unwrap_or_default();
+
+            if state.consume_restore_echo(&mimes) {
+                offer.destroy();
+                return;
+            }
+
+            // Private mode: bypass ingestion entirely (no offer.receive, no DB Worker job).
+            if state.paused {
+                return;
+            }
 
             if mimes.is_empty() || is_sensitive(&mimes) { return; }
 

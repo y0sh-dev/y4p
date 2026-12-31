@@ -3,7 +3,7 @@
 
 // crates/wayland/src/handlers/data_control/source.rs
 
-use wayland_client::{Dispatch, Connection, QueueHandle};
+use wayland_client::{Dispatch, Connection, Proxy, QueueHandle};
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::{self, ExtDataControlSourceV1};
 use std::io::Write;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -16,7 +16,7 @@ use crate::core::utils::{is_html_mime, strip_html_tags};
 // --- ExtDataControlSourceV1 ---
 
 impl Dispatch<ExtDataControlSourceV1, SourceMetadata> for WaylandState {
-    fn event(state: &mut Self, _source: &ExtDataControlSourceV1, ev: ext_data_control_source_v1::Event, meta: &SourceMetadata, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(state: &mut Self, source: &ExtDataControlSourceV1, ev: ext_data_control_source_v1::Event, meta: &SourceMetadata, _: &Connection, _: &QueueHandle<Self>) {
         match ev {
             ext_data_control_source_v1::Event::Send { mime_type, fd } => {
                 // SAFETY: `raw` is the valid, open fd the compositor just
@@ -59,9 +59,15 @@ impl Dispatch<ExtDataControlSourceV1, SourceMetadata> for WaylandState {
                     drop(std::fs::File::from(fd));
                 }
             }
-            ext_data_control_source_v1::Event::Cancelled => {
+            // A stale source from an earlier restore may cancel after a newer
+            // selection took ownership; only the active source may clear
+            // current_source and its pending echo.
+            ext_data_control_source_v1::Event::Cancelled
+                if state.current_source.as_ref().is_some_and(|active| active.id() == source.id()) =>
+            {
                 state.current_source = None;
-                
+                state.pending_restore_echo = None;
+
                 if state.verbose {
                     println!("{}clipboard ownership relinquished.", LOG_INFO);
                 }

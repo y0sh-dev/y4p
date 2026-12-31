@@ -55,6 +55,9 @@ pub fn run(args: &[String], db: &mut ClipboardDb) {
         }
     };
 
+    let config = crate::core::config::Config::load();
+    let (mime, buffer) = prepare_payload(mime.to_owned(), buffer, config.should_sanitize_images());
+
     // Execute atomic persistence with internal deduplication.
     //
     // BUGFIX: previously `insert_raw` returned `Result<()>`, so the ID of
@@ -65,10 +68,10 @@ pub fn run(args: &[String], db: &mut ClipboardDb) {
     // between the two calls, which could make `store` restore the wrong
     // item to the system clipboard. `insert_raw` now returns the ID
     // directly (computed inside the same transaction), so there is no gap.
-    match db.insert_raw(mime, &buffer) {
+    match db.insert_raw(&mime, &buffer) {
         Ok(real_id) if real_id >= 0 => {
             if ctx.verbose {
-                println!("{}", log_save(mime, buffer.len()));
+                println!("{}", log_save(&mime, buffer.len()));
             }
 
             // IPC: Notify the running daemon to synchronise this new ID
@@ -96,6 +99,17 @@ pub fn run(args: &[String], db: &mut ClipboardDb) {
         Err(e) => {
             eprintln!("{}database transaction failure: {}", LOG_ERROR, e);
         }
+    }
+}
+
+/// Optionally routes the payload through the image pipeline when image
+/// sanitisation is enabled, mirroring daemon ingestion. Non-image MIME types
+/// pass through untouched by the router itself.
+fn prepare_payload(mime: String, buffer: Vec<u8>, sanitize: bool) -> (String, Vec<u8>) {
+    if sanitize {
+        y4p_image::route::route_for_ingest(mime, buffer)
+    } else {
+        (mime, buffer)
     }
 }
 
@@ -130,6 +144,20 @@ mod tests {
                 "{rest:?} must be accepted by store"
             );
         }
+    }
+
+    #[test]
+    fn prepare_payload_leaves_everything_unchanged_when_sanitise_is_off() {
+        let (mime, data) = prepare_payload("image/png".to_owned(), b"bytes".to_vec(), false);
+        assert_eq!(mime, "image/png");
+        assert_eq!(data, b"bytes");
+    }
+
+    #[test]
+    fn prepare_payload_leaves_non_image_mime_unchanged_when_sanitise_is_on() {
+        let (mime, data) = prepare_payload("text/plain".to_owned(), b"hello".to_vec(), true);
+        assert_eq!(mime, "text/plain");
+        assert_eq!(data, b"hello");
     }
 
     #[test]

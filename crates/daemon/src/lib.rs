@@ -398,9 +398,10 @@ fn handle_restore_request(
         if let Some(ref device) = state.device {
             device.set_selection(Some(&source));
             let _ = conn.flush();
+            state.pending_restore_echo = Some(mime);
+            state.current_source = Some(source);
         }
 
-        state.current_source = Some(source);
         metrics.record_egress();
         if state.verbose {
             println!("{}", log_restore(real_id as usize));

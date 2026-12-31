@@ -414,6 +414,7 @@ version = "1.0.0"
 dependencies = [
  "unicode-width",
  "y4p-core",
+ "y4p-image",
  "y4p-storage",
 ]
 

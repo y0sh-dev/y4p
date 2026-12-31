@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 y4p-core = { path = "../core" }
 y4p-storage = { path = "../storage" }
+y4p-image = { path = "../image" }
 # For calculating terminal layout bounds accurately (supports full/half-width).
 unicode-width = "0.2.2"
 
