@@ -136,20 +136,52 @@ pub enum Enqueue {
     Closed,
 }
 
+/// Outcome of a single non-blocking offer to a worker queue.
+pub enum JobSendError {
+    /// The queue is full; the job is returned untouched so retrying never
+    /// clones the payload.
+    Full(ClipboardJob),
+    /// The receiver is gone; no worker will ever consume the job.
+    Closed,
+}
+
+/// Bounded sink for ingest jobs. The daemon's worker uses this to place jobs
+/// and mutations on one FIFO channel, while a plain `SyncSender` keeps working
+/// for tests and standalone queues.
+pub trait JobQueue: Send + Sync {
+    fn try_offer(&self, job: ClipboardJob) -> Result<(), JobSendError>;
+}
+
+impl JobQueue for SyncSender<ClipboardJob> {
+    fn try_offer(&self, job: ClipboardJob) -> Result<(), JobSendError> {
+        match self.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(job)) => Err(JobSendError::Full(job)),
+            Err(TrySendError::Disconnected(_)) => Err(JobSendError::Closed),
+        }
+    }
+}
+
+impl<T: JobQueue + ?Sized> JobQueue for Arc<T> {
+    fn try_offer(&self, job: ClipboardJob) -> Result<(), JobSendError> {
+        (**self).try_offer(job)
+    }
+}
+
 /// Offers `job` to the bounded queue, waiting up to `wait` for room.
 ///
-/// `std` has no timed `send`, so this polls `try_send`; a full queue hands the
-/// job back untouched (`TrySendError::Full`), so retrying never clones the
-/// payload. The caller's thread is the only thing that waits: the Wayland
-/// event loop is never involved.
-pub fn enqueue(tx: &SyncSender<ClipboardJob>, job: ClipboardJob, wait: Duration) -> Enqueue {
+/// `std` has no timed `send`, so this polls `try_offer`; a full queue hands the
+/// job back untouched, so retrying never clones the payload. The caller's
+/// thread is the only thing that waits: the Wayland event loop is never
+/// involved.
+pub fn enqueue<Q: JobQueue + ?Sized>(tx: &Q, job: ClipboardJob, wait: Duration) -> Enqueue {
     let started = Instant::now();
     let mut job = job;
     loop {
-        match tx.try_send(job) {
+        match tx.try_offer(job) {
             Ok(()) => return Enqueue::Queued,
-            Err(TrySendError::Disconnected(_)) => return Enqueue::Closed,
-            Err(TrySendError::Full(returned)) => {
+            Err(JobSendError::Closed) => return Enqueue::Closed,
+            Err(JobSendError::Full(returned)) => {
                 if started.elapsed() >= wait {
                     return Enqueue::Shed;
                 }
