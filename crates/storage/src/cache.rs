@@ -3,9 +3,10 @@
 
 // crates/storage/src/cache.rs
 
-use std::fs;
-use std::io;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::constants::CACHE_FILE_EXTENSION;
 
@@ -41,19 +42,45 @@ impl FileCache {
     /// this path is already the same content and is left alone
     /// ([`Adoption::Present`]); a fresh write reports [`Adoption::Placed`] so
     /// the caller can take it back out if the matching row then fails to
-    /// commit. A failed write removes whatever it had created, so an `Err`
-    /// never leaves a truncated entry that a later call would mistake for
-    /// the real content.
+    /// commit. The payload is written to a unique temporary file in the same
+    /// directory and published with a non-clobbering hard link, so concurrent
+    /// writers never expose a partially written entry: the loser observes
+    /// `AlreadyExists` and reports [`Adoption::Present`]. Only the temporary
+    /// file is ever removed on failure; an existing final entry is untouched.
     pub fn store(&self, hash: &str, data: &[u8]) -> io::Result<Adoption> {
-        let path = self.path(hash);
-        if path.exists() {
-            return Ok(Adoption::Present);
+        let final_path = self.path(hash);
+        let (temp_path, mut file) = self.create_temp(hash)?;
+
+        let write_result = file.write_all(data).and_then(|()| file.flush());
+        drop(file);
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(e);
         }
-        match fs::write(&path, data) {
+
+        let outcome = match fs::hard_link(&temp_path, &final_path) {
             Ok(()) => Ok(Adoption::Placed),
-            Err(e) => {
-                let _ = fs::remove_file(&path);
-                Err(e)
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Adoption::Present),
+            Err(e) => Err(e),
+        };
+        let _ = fs::remove_file(&temp_path);
+        outcome
+    }
+
+    fn create_temp(&self, hash: &str) -> io::Result<(PathBuf, fs::File)> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temp_path = self.cache_dir.join(format!(
+                ".{}.{}.{}.tmp",
+                hash,
+                std::process::id(),
+                nonce
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&temp_path) {
+                Ok(file) => return Ok((temp_path, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
             }
         }
     }
@@ -62,13 +89,25 @@ impl FileCache {
         fs::read(self.path(hash)).ok()
     }
 
-    pub fn remove(&self, hash: &str) {
-        let _ = fs::remove_file(self.path(hash));
+    /// Removes `<hash>.cache`, treating an absent entry as success.
+    pub fn remove(&self, hash: &str) -> io::Result<()> {
+        remove_if_present(&self.path(hash))
     }
 
-    pub fn remove_many(&self, hashes: &[String]) {
-        for h in hashes {
-            self.remove(h);
+    /// Removes every listed cache file, continuing past failures and
+    /// returning the first non-`NotFound` error, if any.
+    pub fn remove_many(&self, hashes: &[String]) -> io::Result<()> {
+        let mut first_error = None;
+        for hash in hashes {
+            if let Err(e) = self.remove(hash)
+                && first_error.is_none()
+            {
+                first_error = Some(e);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -93,8 +132,20 @@ impl FileCache {
     /// same path as the SQLite data directory (see `ClipboardDb::wipe`) —
     /// this removes the directory wholesale.
     pub fn clear(&self) -> std::io::Result<()> {
-        fs::remove_dir_all(&self.cache_dir)?;
+        match fs::remove_dir_all(&self.cache_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         fs::create_dir_all(&self.cache_dir)
+    }
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -135,6 +186,47 @@ mod tests {
 
         assert!(cache.store("h1", b"payload").is_err());
         assert!(!cache.path("h1").exists(), "a failed write must not leave a truncated entry");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn store_returns_present_without_clobbering_and_leaves_no_temp_file() {
+        let root = dir("store-present");
+        let cache = FileCache::new(root.clone());
+        let final_path = cache.path("h1");
+        fs::write(&final_path, b"original").unwrap();
+
+        assert_eq!(cache.store("h1", b"replacement").unwrap(), Adoption::Present);
+        assert_eq!(fs::read(&final_path).unwrap(), b"original", "an existing entry must not be clobbered");
+
+        let entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("h1.cache")], "no temp file is left behind");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remove_of_a_missing_entry_is_ok() {
+        let root = dir("remove-missing");
+        let cache = FileCache::new(root.clone());
+
+        assert!(cache.remove("absent").is_ok());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clear_recreates_a_missing_cache_directory() {
+        let root = dir("clear-missing");
+        let cache = FileCache::new(root.join("absent"));
+
+        cache.clear().unwrap();
+
+        assert!(cache.cache_dir.is_dir(), "clear must recreate the cache directory");
 
         fs::remove_dir_all(root).unwrap();
     }
