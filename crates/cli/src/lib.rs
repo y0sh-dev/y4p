@@ -104,7 +104,7 @@ pub fn handle_command(args: &[String], mut db: ClipboardDb) -> CliAction {
         "paste-from" => return match paste_from::run(args) {
             Some(paste_from::PasteFromRequest::Payload(mime)) => CliAction::PasteFrom(mime),
             Some(paste_from::PasteFromRequest::ListTypes) => CliAction::ListTypes,
-            None => CliAction::None,
+            None => std::process::exit(1),
         },
         "status"     => status::run(args),
         "stats"      => stats::run(args, &db),

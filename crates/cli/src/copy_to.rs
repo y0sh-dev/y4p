@@ -41,15 +41,17 @@ pub fn run(args: &[String], db: &mut ClipboardDb) {
             payload.extend_from_slice(real_id.to_string().as_bytes());
             payload.push(IPC_DELIMITER);
             
-            if stream.write_all(&payload).is_ok() {
-                let _ = stream.flush();
-                // Logs the resolved persistent ID (not the raw CLI input,
-                // which may have been an MRU offset rather than an ID at all).
-                if ctx.verbose { println!("{}", log_restore(real_id as usize)); }
+            if let Err(e) = stream.write_all(&payload).and_then(|()| stream.flush()) {
+                eprintln!("{}failed to notify the daemon: {}", LOG_ERROR, e);
+                std::process::exit(1);
             }
+            // Logs the resolved persistent ID (not the raw CLI input,
+            // which may have been an MRU offset rather than an ID at all).
+            if ctx.verbose { println!("{}", log_restore(real_id as usize)); }
         }
         Err(_) => {
             eprintln!("{}daemon is not running.", LOG_ERROR);
+            std::process::exit(1);
         }
     }
 }
