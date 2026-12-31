@@ -50,15 +50,22 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
 
             // Private mode: bypass ingestion entirely (no offer.receive, no DB Worker job).
             if state.paused {
+                offer.destroy();
                 return;
             }
 
-            if mimes.is_empty() || is_sensitive(&mimes) { return; }
+            if mimes.is_empty() || is_sensitive(&mimes) {
+                offer.destroy();
+                return;
+            }
 
             // Action Mode's `--list-types`: the offer is the answer. Record
             // the advertised types and stop before any candidate selection,
             // reader slot or pipe allocation.
-            if capture_offered_mimes(state, &mimes) { return; }
+            if capture_offered_mimes(state, &mimes) {
+                offer.destroy();
+                return;
+            }
 
             // Every MIME worth requesting for this selection, best first: the
             // ones matching an explicit request (Action Mode), or the
@@ -68,7 +75,10 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
             // become candidates at all — see `select_mime_candidates`.
             let drop_rtf = state.config.should_drop_rtf();
             let candidates = select_mime_candidates(&mimes, state.target_mime.as_deref(), drop_rtf);
-            if candidates.is_empty() { return; }
+            if candidates.is_empty() {
+                offer.destroy();
+                return;
+            }
 
             // Daemon mode only: admit this reader *before* any descriptor is
             // allocated. A refusal costs nothing and cannot hit `EMFILE`;
@@ -79,6 +89,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                     None => {
                         let total = state.ingest_stats.record_shed_reader();
                         ingest::report_shed("too many concurrent readers", total);
+                        offer.destroy();
                         return;
                     }
                 }
@@ -102,7 +113,12 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 // `Builder::spawn` reports a refused thread instead of
                 // panicking like `thread::spawn`; the closure (and with it the
                 // permit and the candidate list) is then dropped, which frees
-                // everything.
+                // everything. The offer proxy is cloned so the thread owns the
+                // handle used for `offer.receive` and destroys it only after
+                // every `receive`/read has finished; if the spawn is refused,
+                // the closure's clone is dropped and the handler destroys the
+                // offer on the failure path instead.
+                let offer_for_thread = offer.clone();
                 let spawned = std::thread::Builder::new().name("y4p-ingest".to_owned()).spawn(move || {
                     ingest_candidates(
                         &candidates,
@@ -111,12 +127,14 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                         permit,
                         enqueue_wait,
                         read_timeout,
-                        |mime| request_pipe(&offer, &conn, mime),
+                        |mime| request_pipe(&offer_for_thread, &conn, mime),
                     );
+                    offer_for_thread.destroy();
                 });
                 if spawned.is_err() {
                     let total = state.ingest_stats.record_shed_reader();
                     ingest::report_shed("could not start a reader thread", total);
+                    offer.destroy();
                 }
             } else {
                 // Action Mode: synchronous read for immediate CLI processing.
@@ -130,6 +148,9 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 {
                     state.rx_buf = bytes;
                 }
+                // Destroy only after the synchronous reads have completed; the
+                // compositor protocol requires `receive` to precede `destroy`.
+                offer.destroy();
             }
         }
     }
