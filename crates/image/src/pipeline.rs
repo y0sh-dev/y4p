@@ -471,18 +471,24 @@ where
         if relayed.is_err() {
             kill_process_group(pid);
         }
-        let timed_out = if watcher.is_some() {
-            // Wait for the exit without reaping, stand the watchdog down,
-            // and only then reap: see `Watchdog` for why this order is what
-            // keeps a late kill from ever hitting a recycled pid.
+        if watcher.is_some() {
+            // Wait for the exit without reaping so the pid stays reserved,
+            // but keep the watchdog armed while the feeder and drainer are
+            // joined: a helper process may still hold stdin or stderr open
+            // after the child itself has exited, and only the armed watchdog
+            // can kill its process group on timeout.
             wait_exit_without_reaping(pid);
+        }
+        let fed = join_worker(feeder);
+        let captured = join_worker(drainer);
+        let timed_out = if watcher.is_some() {
+            // Stand the watchdog down before reaping so a late kill can
+            // never hit a recycled pid (see `Watchdog`).
             watchdog.finish()
         } else {
             false
         };
         let status = child.wait();
-        let fed = join_worker(feeder);
-        let captured = join_worker(drainer);
         if let Some(handle) = watcher {
             let _ = join_worker(handle);
         }
@@ -829,6 +835,17 @@ mod tests {
     fn a_child_that_closes_stdout_and_then_hangs_is_still_killed() {
         // The relay sees EOF at once; only the wait for exit can hang.
         let (result, _, elapsed) = run_sh_timeout("exec >&-; sleep 30", Vec::new(), Duration::from_millis(300));
+        assert!(matches!(result, Err(PipelineError::Timeout(_))), "got {result:?}");
+        assert!(elapsed < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_helper_holding_stderr_open_after_child_exit_is_still_killed() {
+        // The child exits and closes stdout, so the relay sees EOF and the
+        // child becomes waitable; the background helper keeps stderr open,
+        // so the drainer cannot finish until the armed watchdog kills the
+        // process group.
+        let (result, _, elapsed) = run_sh_timeout("sleep 60 >&2 & exit 0", Vec::new(), Duration::from_millis(300));
         assert!(matches!(result, Err(PipelineError::Timeout(_))), "got {result:?}");
         assert!(elapsed < Duration::from_secs(10));
     }
