@@ -12,7 +12,7 @@ use wayland_protocols::ext::data_control::v1::client::{
 use std::sync::{Arc, Mutex, mpsc};
 use crate::core::constants::INGEST_MAX_CONCURRENT_READERS;
 use crate::core::payload::{Payload, PayloadError};
-use crate::ingest::{IngestStats, ReaderGate};
+use crate::ingest::{IngestStats, JobQueue, ReaderGate};
 
 pub struct OfferData {
     pub mimes: Arc<Mutex<Vec<String>>>,
@@ -73,7 +73,7 @@ pub struct WaylandState {
     pub device: Option<ExtDataControlDeviceV1>,
     /// Bounded queue to the daemon's worker (`None` in Action Mode). Never
     /// block on it from the event loop: see `crate::ingest::enqueue`.
-    pub job_tx: Option<mpsc::SyncSender<ClipboardJob>>,
+    pub job_tx: Option<Arc<dyn JobQueue>>,
     /// Caps simultaneous ingestion readers; checked before a pipe is allocated.
     pub reader_gate: Arc<ReaderGate>,
     /// What overload has cost so far; read by the daemon for `y4p status`.
@@ -112,6 +112,13 @@ impl WaylandState {
     // `ClipboardDb` handle in its own scope and passes it explicitly to
     // whatever needs it (see `daemon::handle_restore_request`).
     pub fn new_daemon(job_tx: mpsc::SyncSender<ClipboardJob>, verbose: bool, config: Arc<crate::core::config::Config>) -> Self {
+        let job_tx: Arc<dyn JobQueue> = Arc::new(job_tx);
+        Self::new_daemon_with_queue(job_tx, verbose, config)
+    }
+
+    /// Daemon constructor for a queue that also orders `ingest` jobs with
+    /// mutations (`delete`, `wipe`) on the same FIFO channel.
+    pub fn new_daemon_with_queue(job_tx: Arc<dyn JobQueue>, verbose: bool, config: Arc<crate::core::config::Config>) -> Self {
         Self {
             manager: None,
             manager_id: None,

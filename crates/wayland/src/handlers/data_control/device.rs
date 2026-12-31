@@ -10,11 +10,10 @@ use wayland_protocols::ext::data_control::v1::client::{
 };
 use std::io::{self, Read};
 use std::os::fd::AsFd;
-use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use crate::state::{WaylandState, OfferData, ClipboardJob};
-use crate::ingest::{self, Enqueue, IngestStats, ReaderPermit};
+use crate::ingest::{self, Enqueue, IngestStats, JobQueue, ReaderPermit};
 use crate::core::constants::*;
 use crate::core::payload::{self, Payload, PayloadError, PayloadRoute};
 use crate::core::pipe::DeadlineReader;
@@ -323,15 +322,16 @@ where
 /// makes new selections get refused instead of piling up payloads in memory.
 /// A shed job is dropped here, which frees its buffer.
 #[allow(clippy::too_many_arguments)]
-fn ingest_candidates<F>(
+fn ingest_candidates<Q, F>(
     candidates: &[String],
-    job_tx: &SyncSender<ClipboardJob>,
+    job_tx: &Q,
     stats: &IngestStats,
     _permit: Option<ReaderPermit>,
     enqueue_wait: Duration,
     read_timeout: Duration,
     open: F,
 ) where
+    Q: JobQueue + ?Sized,
     F: FnMut(&str) -> Option<std::fs::File>,
 {
     let deadline = Instant::now() + read_timeout;
@@ -504,7 +504,7 @@ mod tests {
 
     use crate::ingest::ReaderGate;
     use std::io::Write;
-    use std::sync::mpsc::sync_channel;
+    use std::sync::mpsc::{sync_channel, SyncSender};
     use std::time::Instant;
 
     /// A pipe whose write end already carries `bytes` and is closed, so the

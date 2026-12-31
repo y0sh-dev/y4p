@@ -184,7 +184,7 @@ pub fn start_daemon(mut db: ClipboardDb, verbose: bool) -> DaemonExit {
             return DaemonExit::StartFailed;
         }
     };
-    let mut state = WaylandState::new_daemon(writer.sender(), verbose, config);
+    let mut state = WaylandState::new_daemon_with_queue(Arc::new(writer.sender()), verbose, config);
 
     if event_queue.roundtrip(&mut state).is_err() {
         eprintln!("{}{}", LOG_ERROR, MSG_WAYLAND_CONN_FAIL);
@@ -363,49 +363,58 @@ fn handle_restore_request(
         }
     };
 
-    if let Some((mime, location)) = resolved
-        && let Some(ref manager) = state.manager {
-        let payload = match location {
-            ContentLocation::InlineBlob(id) => {
-                let data = read_db.get_content_by_id(id)
-                    .map(|(_, d)| d)
-                    .unwrap_or_default();
-                Payload::Memory(data)
-            }
-            ContentLocation::CacheFile(path) => Payload::File(path),
-        };
-
-        let meta = SourceMetadata { mime: mime.clone(), payload };
-
-        let source = manager.create_data_source(qh, meta);
-
-        // Broadcaster Strategy: advertise compatible MIMEs alongside the
-        // stored one so the paste target can pick whichever it understands.
-        source.offer(mime.clone());
-
-        if is_html_mime(&mime) {
-            for alt in HTML_MIME_ALTS {
-                if *alt != mime { source.offer(alt.to_string()); }
-            }
-        } else if mime.contains("text") || mime.contains("UTF8") {
-            // Covers the text/plain family and text/uri-list (already
-            // contains "text") with the same plain-text alternates.
-            for alt in TEXT_MIME_ALTS {
-                if *alt != mime { source.offer(alt.to_string()); }
-            }
-        }
-
-        if let Some(ref device) = state.device {
-            device.set_selection(Some(&source));
-            let _ = conn.flush();
-            state.pending_restore_echo = Some(mime);
-            state.current_source = Some(source);
-        }
-
-        metrics.record_egress();
+    let Some((mime, location)) = resolved else { return };
+    let Some(ref manager) = state.manager else { return };
+    let Some(ref device) = state.device else {
         if state.verbose {
-            println!("{}", log_restore(real_id as usize));
+            eprintln!("{}cannot restore record {}: no data-control device is bound", LOG_ERROR, real_id);
         }
+        return;
+    };
+
+    let payload = match location {
+        ContentLocation::InlineBlob(id) => match read_db.get_content_by_id(id) {
+            Some((_, data)) => Payload::Memory(data),
+            None => {
+                eprintln!("{}cannot read record {} for egress: payload is unavailable", LOG_ERROR, real_id);
+                return;
+            }
+        },
+        ContentLocation::CacheFile(path) => Payload::File(path),
+    };
+
+    let meta = SourceMetadata { mime: mime.clone(), payload };
+
+    let source = manager.create_data_source(qh, meta);
+
+    // Broadcaster Strategy: advertise compatible MIMEs alongside the
+    // stored one so the paste target can pick whichever it understands.
+    source.offer(mime.clone());
+
+    if is_html_mime(&mime) {
+        for alt in HTML_MIME_ALTS {
+            if *alt != mime { source.offer(alt.to_string()); }
+        }
+    } else if mime.contains("text") || mime.contains("UTF8") {
+        // Covers the text/plain family and text/uri-list (already
+        // contains "text") with the same plain-text alternates.
+        for alt in TEXT_MIME_ALTS {
+            if *alt != mime { source.offer(alt.to_string()); }
+        }
+    }
+
+    device.set_selection(Some(&source));
+    if let Err(e) = conn.flush() {
+        eprintln!("{}failed to flush selection for record {}: {}", LOG_ERROR, real_id, e);
+        source.destroy();
+        return;
+    }
+    state.pending_restore_echo = Some(mime);
+    state.current_source = Some(source);
+
+    metrics.record_egress();
+    if state.verbose {
+        println!("{}", log_restore(real_id as usize));
     }
 }
 
